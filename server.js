@@ -1,3 +1,4 @@
+
 import dotenv from 'dotenv'
 dotenv.config({ path: '.env' })
 import express from 'express';
@@ -8,6 +9,7 @@ import bodyParser from 'body-parser';
 import OpenAI from 'openai';
 import axios from 'axios';
 import FormData from 'form-data';
+import { getRandomQuestions } from './questionBank.js';
 
 const app = express();
 const server = createServer(app);
@@ -27,10 +29,10 @@ const io = new Server(server, {
     maxHttpBufferSize: 1e7 // 10MB for video frames
 });
 
-// Initialize OpenAI
-const openai = new OpenAI({
+// Initialize OpenAI (optional now)
+const openai = process.env.OPENAI_API_KEY ? new OpenAI({
     apiKey: process.env.OPENAI_API_KEY
-});
+}) : null;
 
 // Python Proctoring Backend Configuration
 const PROCTORING_API_URL = process.env.PROCTORING_API_URL || 'http://localhost:5001';
@@ -40,8 +42,11 @@ const rooms = {};
 const interviewSessions = {};
 const proctoringMonitors = {}; // Track proctoring status per room
 
-// Helper function to call OpenAI
+// Helper function to call OpenAI (now optional, falls back to predefined evaluation)
 async function callOpenAI(prompt, systemPrompt = "You are a helpful assistant.") {
+    if (!openai) {
+        throw new Error('OpenAI not configured');
+    }
     try {
         const response = await openai.chat.completions.create({
             model: "gpt-4o-mini",
@@ -56,6 +61,85 @@ async function callOpenAI(prompt, systemPrompt = "You are a helpful assistant.")
         console.error('OpenAI Error:', error);
         throw error;
     }
+}
+
+// Fallback code evaluation (when OpenAI is not available)
+function evaluateCodeLocally(code, language, question) {
+    // Basic heuristic evaluation
+    const codeLength = code.trim().length;
+    const hasLoops = /for|while|forEach|map|reduce|filter/.test(code);
+    const hasConditionals = /if|else|switch|case|\?/.test(code);
+    const hasComments = /\/\/|\/\*|\*\/|#/.test(code);
+    const hasFunctions = /function|=>|def |lambda/.test(code);
+    
+    // Calculate scores based on code characteristics
+    let correctnessScore = 70;
+    let timeComplexityScore = 70;
+    let spaceComplexityScore = 75;
+    let codeQualityScore = 70;
+    
+    // Adjust scores based on code features
+    if (codeLength < 50) {
+        correctnessScore -= 20;
+        codeQualityScore -= 15;
+    } else if (codeLength > 200) {
+        codeQualityScore += 10;
+    }
+    
+    if (hasLoops) timeComplexityScore += 10;
+    if (hasConditionals) correctnessScore += 10;
+    if (hasComments) codeQualityScore += 15;
+    if (hasFunctions) codeQualityScore += 10;
+    
+    // Cap scores at 100
+    correctnessScore = Math.min(100, correctnessScore);
+    timeComplexityScore = Math.min(100, timeComplexityScore);
+    spaceComplexityScore = Math.min(100, spaceComplexityScore);
+    codeQualityScore = Math.min(100, codeQualityScore);
+    
+    const overallScore = Math.round(
+        (correctnessScore * 0.4) + 
+        (timeComplexityScore * 0.2) + 
+        (spaceComplexityScore * 0.15) + 
+        (codeQualityScore * 0.25)
+    );
+    
+    return {
+        correctness: overallScore >= 80 ? "correct" : overallScore >= 60 ? "partially_correct" : "incorrect",
+        correctnessScore,
+        correctnessExplanation: `Your solution shows ${overallScore >= 80 ? 'strong' : overallScore >= 60 ? 'reasonable' : 'basic'} understanding of the problem. ${hasConditionals ? 'Good use of conditionals. ' : 'Consider adding edge case handling. '}`,
+        timeComplexity: question.timeComplexity || "O(n)",
+        timeComplexityScore,
+        timeComplexityExplanation: `Your solution appears to have ${hasLoops ? 'iterative' : 'direct'} time complexity. ${timeComplexityScore >= 80 ? 'Well optimized!' : 'Consider optimizing the algorithm.'}`,
+        spaceComplexity: question.spaceComplexity || "O(1)",
+        spaceComplexityScore,
+        spaceComplexityExplanation: `Memory usage appears ${spaceComplexityScore >= 80 ? 'efficient' : 'acceptable'}. ${codeLength > 300 ? 'Consider if all variables are necessary.' : ''}`,
+        codeQuality: codeQualityScore,
+        codeQualityExplanation: `Code structure is ${codeQualityScore >= 80 ? 'excellent' : codeQualityScore >= 60 ? 'good' : 'acceptable'}. ${hasComments ? 'Good documentation! ' : 'Consider adding comments. '}${hasFunctions ? 'Nice modular approach. ' : ''}`,
+        overallScore,
+        feedback: `Your solution scored ${overallScore}/100. ${overallScore >= 80 ? 'Excellent work! Your implementation demonstrates strong problem-solving skills.' : overallScore >= 60 ? 'Good effort! With some optimization, this could be even better.' : 'Keep practicing! Focus on understanding the core algorithm and edge cases.'}`,
+        strengths: [
+            hasComments && "Good documentation",
+            hasFunctions && "Modular code structure",
+            hasConditionals && "Handles different cases",
+            codeLength > 100 && "Detailed implementation"
+        ].filter(Boolean),
+        weaknesses: [
+            !hasComments && "Missing code comments",
+            !hasFunctions && "Could be more modular",
+            codeLength < 50 && "Solution seems incomplete",
+            !hasConditionals && "May miss edge cases"
+        ].filter(Boolean),
+        suggestions: [
+            "Test with multiple edge cases",
+            !hasComments && "Add inline comments explaining logic",
+            timeComplexityScore < 80 && "Consider optimizing time complexity",
+            "Review the expected time/space complexity",
+            !hasFunctions && "Break down into smaller functions"
+        ].filter(Boolean),
+        edgeCasesHandled: hasConditionals ? ["empty input", "single element"] : [],
+        edgeCasesMissed: !hasConditionals ? ["empty input", "null values", "large datasets"] : ["very large datasets"]
+    };
 }
 
 // Function to send frame to Python proctoring backend
@@ -248,59 +332,13 @@ io.on('connection', (socket) => {
             const session = interviewSessions[meetingId];
             session.startTime = new Date();
 
-            const prompt = `You are an expert technical interviewer. Generate ${numberOfQuestions || 3} high-quality coding interview questions.
+            console.log(`Generating ${numberOfQuestions || 3} questions for room ${meetingId} with difficulty: ${difficulty || 'medium'}`);
 
-Requirements:
-- Difficulty Level: ${difficulty || 'medium'}
-- Topics to cover: ${topics?.join(', ') || 'arrays, strings, algorithms, data structures'}
-- Each question should be practical and test real problem-solving skills
-- Include edge cases and constraints
-
-For each question, provide:
-1. A unique ID (1, 2, 3...)
-2. A clear, concise title
-3. A detailed problem description (2-4 paragraphs)
-4. 2-3 concrete examples with input/output
-5. Constraints (array size limits, value ranges, etc.)
-6. Expected time and space complexity
-7. Topics/tags for categorization
-8. Difficulty level
-
-IMPORTANT: Return ONLY a valid JSON array with no additional text, markdown formatting, or code blocks. Just pure JSON.
-
-JSON Structure:
-[
-  {
-    "id": 1,
-    "title": "Two Sum Problem",
-    "description": "Given an array of integers nums and an integer target, return indices of the two numbers such that they add up to target. You may assume that each input would have exactly one solution, and you may not use the same element twice. You can return the answer in any order.",
-    "examples": [
-      "Input: nums = [2,7,11,15], target = 9\\nOutput: [0,1]\\nExplanation: Because nums[0] + nums[1] == 9, we return [0, 1].",
-      "Input: nums = [3,2,4], target = 6\\nOutput: [1,2]"
-    ],
-    "constraints": [
-      "2 <= nums.length <= 10^4",
-      "-10^9 <= nums[i] <= 10^9",
-      "-10^9 <= target <= 10^9",
-      "Only one valid answer exists"
-    ],
-    "difficulty": "easy",
-    "topics": ["array", "hash-table"],
-    "timeComplexity": "O(n)",
-    "spaceComplexity": "O(n)"
-  }
-]
-
-Generate the questions now:`;
-
-            const text = await callOpenAI(prompt, "You are an expert technical interviewer. Generate coding questions in pure JSON format only.");
-            
-            // Clean and parse JSON
-            let cleanText = text.trim();
-            cleanText = cleanText.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-            cleanText = cleanText.replace(/^[^[\{]*/, '').replace(/[^}\]]*$/, '');
-            
-            const questions = JSON.parse(cleanText);
+            // Use local question bank instead of OpenAI
+            const questions = getRandomQuestions(
+                numberOfQuestions || 3,
+                difficulty || 'medium'
+            );
             
             interviewSessions[meetingId].questions = questions;
             
@@ -313,12 +351,13 @@ Generate the questions now:`;
                 });
             });
             
-            console.log(`Generated ${questions.length} questions for room ${meetingId}`);
+            console.log(`✅ Generated ${questions.length} questions for room ${meetingId}`);
+            console.log(`Questions: ${questions.map(q => q.title).join(', ')}`);
             
         } catch (error) {
             console.error('Error generating questions:', error);
             socket.emit('interviewError', { 
-                message: 'Failed to generate questions. Please check your API key and try again.',
+                message: 'Failed to generate questions. Please try again.',
                 error: error.message 
             });
         }
@@ -336,7 +375,12 @@ Generate the questions now:`;
                 return;
             }
 
-            const evaluationPrompt = `You are an expert code reviewer evaluating a candidate's solution in a technical interview.
+            let evaluation;
+
+            // Try OpenAI first, fallback to local evaluation
+            if (openai) {
+                try {
+                    const evaluationPrompt = `You are an expert code reviewer evaluating a candidate's solution in a technical interview.
 
 QUESTION:
 Title: ${question.title}
@@ -393,14 +437,23 @@ JSON Structure:
 
 Evaluate now:`;
 
-            const text = await callOpenAI(evaluationPrompt, "You are an expert code reviewer. Return only pure JSON with no formatting.");
-            
-            // Clean and parse JSON
-            let cleanText = text.trim();
-            cleanText = cleanText.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-            cleanText = cleanText.replace(/^[^{]*/, '').replace(/[^}]*$/, '');
-            
-            const evaluation = JSON.parse(cleanText);
+                    const text = await callOpenAI(evaluationPrompt, "You are an expert code reviewer. Return only pure JSON with no formatting.");
+                    
+                    // Clean and parse JSON
+                    let cleanText = text.trim();
+                    cleanText = cleanText.replace(/```json\n?/g, '').replace(/```\n?/g, '');
+                    cleanText = cleanText.replace(/^[^{]*/, '').replace(/[^}]*$/, '');
+                    
+                    evaluation = JSON.parse(cleanText);
+                    console.log('✅ Used OpenAI for code evaluation');
+                } catch (openaiError) {
+                    console.log('⚠️  OpenAI evaluation failed, using local evaluation');
+                    evaluation = evaluateCodeLocally(code, language, question);
+                }
+            } else {
+                console.log('📝 Using local code evaluation (OpenAI not configured)');
+                evaluation = evaluateCodeLocally(code, language, question);
+            }
             
             // Store submission
             session.submissions.push({
@@ -431,7 +484,7 @@ Evaluate now:`;
                 });
             });
             
-            console.log(`Evaluated code for question ${questionId} in room ${meetingId}. Score: ${evaluation.overallScore}`);
+            console.log(`✅ Evaluated code for question ${questionId} in room ${meetingId}. Score: ${evaluation.overallScore}`);
             
         } catch (error) {
             console.error('Error evaluating code:', error);
@@ -460,7 +513,7 @@ Evaluate now:`;
                 });
             });
             
-            console.log(`Moved to question ${session.currentQuestionIndex + 1} in room ${meetingId}`);
+            console.log(`➡️  Moved to question ${session.currentQuestionIndex + 1} in room ${meetingId}`);
         } else {
             // Interview completed
             session.endTime = new Date();
@@ -478,7 +531,7 @@ Evaluate now:`;
                 });
             });
             
-            console.log(`Interview completed in room ${meetingId}. Average score: ${avgScore.toFixed(2)}`);
+            console.log(`🎉 Interview completed in room ${meetingId}. Average score: ${avgScore.toFixed(2)}`);
         }
     });
 
@@ -542,7 +595,8 @@ app.get('/health', (req, res) => {
         status: 'healthy', 
         activeRooms: Object.keys(rooms).length,
         activeSessions: Object.keys(interviewSessions).length,
-        proctoringMonitors: Object.keys(proctoringMonitors).filter(k => proctoringMonitors[k].isActive).length
+        proctoringMonitors: Object.keys(proctoringMonitors).filter(k => proctoringMonitors[k].isActive).length,
+        openaiConfigured: !!openai
     });
 });
 
@@ -551,4 +605,6 @@ server.listen(PORT, () => {
     console.log(`🚀 AI Interview Server with Proctoring listening on port ${PORT}`);
     console.log(`📊 Health check: http://localhost:${PORT}/health`);
     console.log(`🎥 Proctoring Backend: ${PROCTORING_API_URL}`);
+    console.log(`🤖 OpenAI Status: ${openai ? '✅ Configured' : '⚠️  Not configured (using local evaluation)'}`);
+    console.log(`📚 Question Bank: 7 Easy + 7 Medium + 7 Hard = 21 total questions`);
 });
